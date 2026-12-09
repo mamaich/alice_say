@@ -85,6 +85,8 @@
 #define REV_STARTED 2
 
 #define ACL_METHOD 1               /* AliceCapabilityListenerMethod */
+#define ACL_STATE 2                /* AliceCapabilityListenerMethod.state (AliceState) */
+#define ACL_STATE_CHANGED 0
 #define ACL_TTS_COMPLETED 1
 #define ACL_TTS_STARTED 6
 
@@ -309,12 +311,28 @@ static int send_frame(int fd, const buf_t* msg) {
     return write_all(fd, msg->p, msg->len);
 }
 
+/* Обработка quasar.proto.AliceState: печать ответа (-j) и отслеживание речи (SPEAKING -> другое) */
+static void handle_state(const uint8_t* d, size_t n, const char* reqid, int print_json, int got_reply,
+                         int* printed, int* tts_started, int* got_tts) {
+    pb_field_t sf, rs, rt, rid;
+    int state = pb_find(d, n, AS_STATE, &sf) && sf.wt == 0 ? (int)sf.v : 0;
+    vlog("  state=%d", state);
+    if (print_json && !*printed && pb_find(d, n, AS_RESPONSE_STATE, &rs) && rs.wt == 2 &&
+        pb_find(rs.d, rs.n, RS_REQUEST_ID, &rid) && rid.wt == 2 && rid.n == 36 && memcmp(rid.d, reqid, 36) == 0 &&
+        pb_find(rs.d, rs.n, RS_TEXT, &rt) && rt.wt == 2 && rt.n) {
+        printf("%.*s\n", (int)rt.n, (const char*)rt.d);
+        *printed = 1;
+    }
+    if (state == AS_SPEAKING) *tts_started = 1;
+    else if (got_reply && *tts_started) *got_tts = 1;
+}
+
 static void usage(const char* argv0) {
     fprintf(stderr,
         "alice_say " VERSION " — отправить фразу/запрос Алисе на станции (через IPC aliced)\n"
         "\n"
         "Использование: %s [опции] <фраза...>\n"
-        "  (без фразы — текст читается из stdin)\n"
+        "  (фраза \"-\" — текст читается из stdin)\n"
         "\n"
         "Режимы:\n"
         "  по умолчанию   запрос Алисе \"повтори за мной <фраза>\" (как 'q' в q cli)\n"
@@ -332,7 +350,8 @@ static void usage(const char* argv0) {
         "  -T <сек>       (для -w) сколько ждать окончания речи после ответа (по умолчанию 60)\n"
         "  -w             ждать окончания речи (по alice_state: SPEAKING -> не SPEAKING)\n"
         "  -j             напечатать ответ: JSON VINS (старые прошивки) или текст ответа Алисы\n"
-        "  -L             старый формат IPC (QuasarMessage.remoting=210 без конверта 252/253)\n"
+        "  -L / -E        принудительно старый формат IPC (remoting=210) / новый (конверт 252/253);\n"
+        "                 по умолчанию определяется по первому сообщению от aliced\n"
         "  -V             подробный лог в stderr (-VV — с hex-дампом)\n"
         "\n"
         "Коды выхода: 0 — успех, 1 — ошибка Алисы/таймаут, 2 — ошибка аргументов/соединения\n",
@@ -344,10 +363,10 @@ int main(int argc, char** argv) {
     const char* cfg = NULL;
     const char* prefix = "повтори за мной";
     int port = -1, timeout_s = 60, tts_timeout_s = 60, raw = 0, vocalize = 0, append = 0, stop_tts = 0;
-    int wait_tts = 0, print_json = 0, legacy = 0;
+    int wait_tts = 0, print_json = 0, legacy = -1; /* -1 — автоопределение */
     int opt;
 
-    while ((opt = getopt(argc, argv, "qP:vaxp:c:H:t:T:wjLVh")) != -1) {
+    while ((opt = getopt(argc, argv, "qP:vaxp:c:H:t:T:wjLEVh")) != -1) {
         switch (opt) {
             case 'q': raw = 1; break;
             case 'P': prefix = optarg; break;
@@ -362,6 +381,7 @@ int main(int argc, char** argv) {
             case 'w': wait_tts = 1; break;
             case 'j': print_json = 1; break;
             case 'L': legacy = 1; break;
+            case 'E': legacy = 0; break;
             case 'V': g_verbose++; break;
             case 'h': default: usage(argv[0]); return opt == 'h' ? 0 : 2;
         }
@@ -370,12 +390,14 @@ int main(int argc, char** argv) {
     /* текст фразы */
     buf_t text = {0};
     if (!stop_tts) {
-        if (optind < argc) {
+        if (optind >= argc) { usage(argv[0]); return 2; }
+        if (!(argc - optind == 1 && strcmp(argv[optind], "-") == 0)) {
             for (int i = optind; i < argc; i++) {
                 if (i > optind) b_put(&text, " ", 1);
                 b_put(&text, argv[i], strlen(argv[i]));
             }
         } else {
+            /* "-" — фраза из stdin */
             char tmp[4096];
             size_t n;
             while ((n = fread(tmp, 1, sizeof tmp, stdin)) > 0) b_put(&text, tmp, n);
@@ -451,14 +473,7 @@ int main(int argc, char** argv) {
     buf_t rem = {0};
     pb_str(&rem, RM_REMOTE_OBJECT_ID, "AliceCapability");
     pb_msg(&rem, RM_ALICE_CAP_METHOD, &acm);
-    buf_t qm = {0};
-    if (legacy) {
-        pb_msg(&qm, QM_REMOTING, &rem);
-    } else {
-        pb_msg(&qm, QM_ENV_PAYLOAD, &rem);
-        pb_uint(&qm, QM_ENV_TYPE, QM_REMOTING);
-    }
-    b_free(&acm); b_free(&rem);
+    b_free(&acm);
 
     /* ---- соединение ---- */
     int fd = socket(AF_INET, SOCK_STREAM, 0);
@@ -471,10 +486,51 @@ int main(int argc, char** argv) {
     if (connect(fd, (struct sockaddr*)&sa, sizeof sa) < 0) die("connect %s:%d: %s", host, port, strerror(errno));
     int one = 1;
     setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof one);
-    vlog("подключено к %s:%d, отправляю %zu байт, request_id=%s", host, port, qm.len, reqid);
+    vlog("подключено к %s:%d", host, port);
 
-    if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
+    /* ---- определение формата IPC ----
+     * Сразу после подключения aliced присылает свои сообщения (alice_state и др.).
+     * Новые прошивки шлют конверт {252,253}, старые — обычные поля QuasarMessage. */
+    buf_t in = {0};
+    if (legacy < 0) {
+        long long end = now_ms() + 2000;
+        while (legacy < 0) {
+            long long left = end - now_ms();
+            if (left <= 0) break;
+            struct pollfd pf = {fd, POLLIN, 0};
+            int pr = poll(&pf, 1, (int)left);
+            if (pr < 0) { if (errno == EINTR) continue; die("poll: %s", strerror(errno)); }
+            if (pr == 0) break;
+            char tmp[65536];
+            ssize_t r = recv(fd, tmp, sizeof tmp, 0);
+            if (r <= 0) die("соединение закрыто сервером");
+            b_put(&in, tmp, (size_t)r);
+            if (in.len >= 4) {
+                uint32_t len = in.p[0] | (in.p[1] << 8) | (in.p[2] << 16) | ((uint32_t)in.p[3] << 24);
+                if (in.len - 4 >= len) {
+                    pb_field_t x;
+                    legacy = pb_find(in.p + 4, len, QM_ENV_TYPE, &x) ? 0 : 1;
+                }
+            }
+        }
+        if (legacy < 0) vlog("формат IPC не определён — отправляю в обоих форматах");
+        else vlog("формат IPC: %s", legacy ? "старый (remoting=210)" : "конверт 252/253");
+    }
+
+    buf_t qm = {0};
+    if (legacy != 0) { /* старый формат (или неизвестно) */
+        pb_msg(&qm, QM_REMOTING, &rem);
+        if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
+        qm.len = 0;
+    }
+    if (legacy != 1) { /* конверт (или неизвестно) */
+        pb_msg(&qm, QM_ENV_PAYLOAD, &rem);
+        pb_uint(&qm, QM_ENV_TYPE, QM_REMOTING);
+        if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
+    }
+    vlog("запрос отправлен, request_id=%s", reqid);
     b_free(&qm);
+    b_free(&rem);
 
     /* для -x / -v ответов с request_id нет */
     int need_reply = !stop_tts && !vocalize && timeout_s > 0;
@@ -494,10 +550,10 @@ int main(int argc, char** argv) {
     }
 
     /* ---- чтение ответов ---- */
-    buf_t in = {0};
     int rc = need_reply ? 1 : 0, got_reply = !need_reply, got_tts = !need_tts, tts_started = 0, printed = 0;
     long long start_ms = now_ms();
     long long reply_ms = got_reply ? start_ms : 0; /* момент ответа — от него ждём речь */
+    size_t skip = in.len; /* байты, полученные до отправки запроса */
 
     while (!(got_reply && got_tts)) {
         if (got_reply && !got_tts && !tts_started && now_ms() - reply_ms > 5000) {
@@ -547,22 +603,15 @@ int main(int argc, char** argv) {
                 is_rem = pb_find(m, len, QM_REMOTING, &rf) && rf.wt == 2;
                 is_state = pb_find(m, len, QM_ALICE_STATE, &st) && st.wt == 2;
             }
+            /* кадры, пришедшие до отправки запроса (начальное состояние) — не учитываем */
+            if (skip) {
+                size_t fl = 4 + (size_t)len;
+                if (skip >= fl) { skip -= fl; vlog("пропускаю кадр, полученный до запроса"); continue; }
+                skip = 0;
+            }
             if (is_state) {
-                pb_field_t sf;
-                int state = pb_find(st.d, st.n, AS_STATE, &sf) && sf.wt == 0 ? (int)sf.v : 0;
-                vlog("alice_state: state=%d", state);
-                pb_field_t rs, rt, rid;
-                if (print_json && !printed && pb_find(st.d, st.n, AS_RESPONSE_STATE, &rs) && rs.wt == 2 &&
-                    pb_find(rs.d, rs.n, RS_REQUEST_ID, &rid) && rid.wt == 2 && rid.n == 36 && memcmp(rid.d, reqid, 36) == 0 &&
-                    pb_find(rs.d, rs.n, RS_TEXT, &rt) && rt.wt == 2 && rt.n) {
-                    printf("%.*s\n", (int)rt.n, (const char*)rt.d);
-                    printed = 1;
-                }
-                if (state == AS_SPEAKING) {
-                    tts_started = 1;
-                } else if (got_reply && tts_started && state != AS_SPEAKING) {
-                    got_tts = 1;
-                }
+                vlog("alice_state:");
+                handle_state(st.d, st.n, reqid, print_json, got_reply, &printed, &tts_started, &got_tts);
             }
             if (!is_rem && is_state) continue;
             if (!is_rem && g_verbose < 2 && pb_find(m, len, QM_ENV_TYPE, &env_t)) continue;
@@ -619,6 +668,10 @@ int main(int argc, char** argv) {
                 vlog("AliceCapabilityListener method=%d", method);
                 if (method == ACL_TTS_STARTED) tts_started = 1;
                 if (method == ACL_TTS_COMPLETED && (got_reply || tts_started)) got_tts = 1;
+                pb_field_t ls;
+                /* старые прошивки: смена состояния приходит как STATE_CHANGED{state: AliceState} */
+                if (method == ACL_STATE_CHANGED && pb_find(f.d, f.n, ACL_STATE, &ls) && ls.wt == 2)
+                    handle_state(ls.d, ls.n, reqid, print_json, got_reply, &printed, &tts_started, &got_tts);
             }
         }
         if (off) {
