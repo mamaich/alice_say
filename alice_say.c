@@ -35,6 +35,15 @@
 #define QM_ENV_PAYLOAD 252
 #define QM_ENV_TYPE 253
 #define QM_ALICE_STATE 3           /* QuasarMessage.alice_state */
+/* Очень старые прошивки (напр. yandexstation_2 2021 г.): нет Remoting, текстовый запрос — vins_call */
+#define QM_REQUEST_ID 1            /* QuasarMessage.request_id */
+#define QM_VINS_CALL 79            /* QuasarMessage.vins_call (VinsCall) */
+#define QM_VINS_CALL_RESPONSE 80   /* QuasarMessage.vins_call_response (VinsCallResponse) */
+#define VC_TEXT_INPUT 1            /* VinsCall.text_input */
+#define VCR_STATUS 2               /* VinsCallResponse: OK=0, ERROR=1 */
+#define VCR_ERROR_CODE 4
+#define VCR_ERROR_TEXT 5
+#define VCR_VINS_RESPONSE 7
 #define AS_STATE 1                 /* AliceState.state: IDLE=0 LISTENING=1 SPEAKING=2 BUSY=3 */
 #define AS_SPEAKING 2
 #define AS_RESPONSE_STATE 14       /* AliceState.response_state */
@@ -335,9 +344,9 @@ static void usage(const char* argv0) {
         "  (фраза \"-\" — текст читается из stdin)\n"
         "\n"
         "Режимы:\n"
-        "  по умолчанию   запрос Алисе \"повтори за мной <фраза>\" (как 'q' в q cli)\n"
+        "  по умолчанию   запрос Алисе \"скажи <фраза>\" (как 'q' в q cli)\n"
         "  -q             отправить текст как есть (произвольный запрос: \"сколько времени\")\n"
-        "  -P <префикс>   свой префикс вместо \"повтори за мной\" (напр. -P \"скажи\")\n"
+        "  -P <префикс>   свой префикс вместо \"скажи\" (напр. -P \"повтори за мной\")\n"
         "  -v             прямая озвучка через TTS (START_VOCALIZE), без запроса в диалог\n"
         "  -a             (для -v) добавить в очередь, а не прерывать текущую речь\n"
         "  -x             остановить текущую речь (STOP_TTS) и выйти\n"
@@ -352,6 +361,8 @@ static void usage(const char* argv0) {
         "  -j             напечатать ответ: JSON VINS (старые прошивки) или текст ответа Алисы\n"
         "  -L / -E        принудительно старый формат IPC (remoting=210) / новый (конверт 252/253);\n"
         "                 по умолчанию определяется по первому сообщению от aliced\n"
+        "  -O             сразу старый API vins_call (прошивки без Remoting, напр. yandexstation_2 2021);\n"
+        "                 по умолчанию переход на него — если Remoting-запрос не подтверждён за 3 с\n"
         "  -V             подробный лог в stderr (-VV — с hex-дампом)\n"
         "\n"
         "Коды выхода: 0 — успех, 1 — ошибка Алисы/таймаут, 2 — ошибка аргументов/соединения\n",
@@ -361,12 +372,13 @@ static void usage(const char* argv0) {
 int main(int argc, char** argv) {
     const char* host = "127.0.0.1";
     const char* cfg = NULL;
-    const char* prefix = "повтори за мной";
+    const char* prefix = "скажи";
     int port = -1, timeout_s = 60, tts_timeout_s = 60, raw = 0, vocalize = 0, append = 0, stop_tts = 0;
     int wait_tts = 0, print_json = 0, legacy = -1; /* -1 — автоопределение */
+    int old_api = 0, vincall_sent = 0;
     int opt;
 
-    while ((opt = getopt(argc, argv, "qP:vaxp:c:H:t:T:wjLEVh")) != -1) {
+    while ((opt = getopt(argc, argv, "qP:vaxp:c:H:t:T:wjLEOVh")) != -1) {
         switch (opt) {
             case 'q': raw = 1; break;
             case 'P': prefix = optarg; break;
@@ -382,6 +394,7 @@ int main(int argc, char** argv) {
             case 'j': print_json = 1; break;
             case 'L': legacy = 1; break;
             case 'E': legacy = 0; break;
+            case 'O': old_api = 1; legacy = 1; break;
             case 'V': g_verbose++; break;
             case 'h': default: usage(argv[0]); return opt == 'h' ? 0 : 2;
         }
@@ -424,7 +437,7 @@ int main(int argc, char** argv) {
     char reqid[37];
     make_uuid(reqid);
 
-    buf_t acm = {0};
+    buf_t acm = {0}, vincall = {0};
     if (stop_tts) {
         pb_uint(&acm, ACM_METHOD, ACM_STOP_TTS);
     } else if (vocalize) {
@@ -468,6 +481,18 @@ int main(int argc, char** argv) {
         pb_msg(&acm, ACM_VINS_REQUEST, &vr);
         pb_uint(&acm, ACM_EVENTS, 1);
         b_free(&ev); b_free(&es); b_free(&vr);
+
+        /* очень старые прошивки (без Remoting): QuasarMessage{request_id, vins_call{text_input}} */
+        buf_t q = {0}, vcm = {0};
+        if (!raw && prefix && *prefix) {
+            b_put(&q, prefix, strlen(prefix));
+            b_put(&q, " ", 1);
+        }
+        b_put(&q, text.p, strlen((const char*)text.p));
+        pb_bytes(&vcm, VC_TEXT_INPUT, q.p, q.len);
+        pb_str(&vincall, QM_REQUEST_ID, reqid);
+        pb_msg(&vincall, QM_VINS_CALL, &vcm);
+        b_free(&q); b_free(&vcm);
     }
 
     buf_t rem = {0};
@@ -518,12 +543,17 @@ int main(int argc, char** argv) {
     }
 
     buf_t qm = {0};
-    if (legacy != 0) { /* старый формат (или неизвестно) */
+    if (old_api && vincall.len) {
+        /* -O: только vins_call (прошивки без Remoting) */
+        if (send_frame(fd, &vincall) < 0) die("send: %s", strerror(errno));
+        vincall_sent = 1;
+        vlog("отправлен vins_call (старый API)");
+    } else if (legacy != 0) { /* старый формат (или неизвестно) */
         pb_msg(&qm, QM_REMOTING, &rem);
         if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
         qm.len = 0;
     }
-    if (legacy != 1) { /* конверт (или неизвестно) */
+    if (!vincall_sent && legacy != 1) { /* конверт (или неизвестно) */
         pb_msg(&qm, QM_ENV_PAYLOAD, &rem);
         pb_uint(&qm, QM_ENV_TYPE, QM_REMOTING);
         if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
@@ -554,8 +584,17 @@ int main(int argc, char** argv) {
     long long start_ms = now_ms();
     long long reply_ms = got_reply ? start_ms : 0; /* момент ответа — от него ждём речь */
     size_t skip = in.len; /* байты, полученные до отправки запроса */
+    /* Старый формат: если Remoting-запрос не подтверждён (ALICE_REQUEST_STARTED) за 3 с,
+     * прошивка, видимо, ещё без Remoting — переотправляем через vins_call. */
+    int remoting_ack = 0;
+    long long fallback_ms = (!vincall_sent && legacy != 0 && vincall.len && need_reply) ? start_ms + 3000 : 0;
 
     while (!(got_reply && got_tts)) {
+        if (fallback_ms && !remoting_ack && !vincall_sent && now_ms() >= fallback_ms) {
+            vlog("нет подтверждения Remoting-запроса за 3 с — отправляю vins_call (старый API)");
+            if (send_frame(fd, &vincall) < 0) die("send: %s", strerror(errno));
+            vincall_sent = 1;
+        }
         if (got_reply && !got_tts && !tts_started && now_ms() - reply_ms > 5000) {
             vlog("речь не началась за 5 с после ответа — завершаю");
             got_tts = 1;
@@ -572,7 +611,7 @@ int main(int argc, char** argv) {
             break;
         }
         struct pollfd pf = {fd, POLLIN, 0};
-        int pr = poll(&pf, 1, (int)(left > 1000 ? 1000 : left));
+        int pr = poll(&pf, 1, (int)(left > 500 ? 500 : left));
         if (pr < 0) { if (errno == EINTR) continue; die("poll: %s", strerror(errno)); }
         if (pr == 0) continue;
         char tmp[65536];
@@ -614,6 +653,34 @@ int main(int argc, char** argv) {
                 handle_state(st.d, st.n, reqid, print_json, got_reply, &printed, &tts_started, &got_tts);
             }
             if (!is_rem && is_state) continue;
+            /* ответ старого API на vins_call */
+            pb_field_t vcr;
+            if (!is_rem && vincall_sent && pb_find(m, len, QM_VINS_CALL_RESPONSE, &vcr) && vcr.wt == 2) {
+                pb_field_t rid, sf, js, ec, et;
+                if (pb_find(m, len, QM_REQUEST_ID, &rid) && rid.wt == 2 && rid.n && (rid.n != 36 || memcmp(rid.d, reqid, 36) != 0)) {
+                    vlog("vins_call_response для чужого request_id, пропускаю");
+                    continue;
+                }
+                int status = pb_find(vcr.d, vcr.n, VCR_STATUS, &sf) && sf.wt == 0 ? (int)sf.v : 0;
+                vlog("vins_call_response: status=%d", status);
+                if (print_json && pb_find(vcr.d, vcr.n, VCR_VINS_RESPONSE, &js) && js.wt == 2 && js.n) {
+                    printf("%.*s\n", (int)js.n, (const char*)js.d);
+                    printed = 1;
+                }
+                got_reply = 1;
+                reply_ms = now_ms();
+                if (status == 0) {
+                    rc = 0;
+                } else {
+                    int hc = pb_find(vcr.d, vcr.n, VCR_ERROR_CODE, &ec) && ec.wt == 2;
+                    int ht = pb_find(vcr.d, vcr.n, VCR_ERROR_TEXT, &et) && et.wt == 2;
+                    fprintf(stderr, "alice_say: ошибка Алисы (%.*s): %.*s\n", hc ? (int)ec.n : 0, hc ? (const char*)ec.d : "",
+                            ht ? (int)et.n : 0, ht ? (const char*)et.d : "");
+                    got_tts = 1;
+                    rc = 1;
+                }
+                continue;
+            }
             if (!is_rem && g_verbose < 2 && pb_find(m, len, QM_ENV_TYPE, &env_t)) continue;
             if (!is_rem) {
                 if (g_verbose) {
@@ -641,6 +708,7 @@ int main(int argc, char** argv) {
                     vlog("событие запроса чужого id, пропускаю");
                     continue;
                 }
+                remoting_ack = 1;
                 if (method == REV_STARTED) {
                     vlog("ALICE_REQUEST_STARTED");
                 } else if (method == REV_COMPLETED) {
