@@ -344,9 +344,9 @@ static void usage(const char* argv0) {
         "  (фраза \"-\" — текст читается из stdin)\n"
         "\n"
         "Режимы:\n"
-        "  по умолчанию   запрос Алисе \"скажи <фраза>\" (как 'q' в q cli)\n"
+        "  по умолчанию   запрос Алисе \"повтори за мной <фраза>\" (как 'q' в q cli)\n"
         "  -q             отправить текст как есть (произвольный запрос: \"сколько времени\")\n"
-        "  -P <префикс>   свой префикс вместо \"скажи\" (напр. -P \"повтори за мной\")\n"
+        "  -P <префикс>   свой префикс вместо \"повтори за мной\" (напр. -P \"скажи\")\n"
         "  -v             прямая озвучка через TTS (START_VOCALIZE), без запроса в диалог\n"
         "  -a             (для -v) добавить в очередь, а не прерывать текущую речь\n"
         "  -x             остановить текущую речь (STOP_TTS) и выйти\n"
@@ -372,7 +372,7 @@ static void usage(const char* argv0) {
 int main(int argc, char** argv) {
     const char* host = "127.0.0.1";
     const char* cfg = NULL;
-    const char* prefix = "скажи";
+    const char* prefix = "повтори за мной";
     int port = -1, timeout_s = 60, tts_timeout_s = 60, raw = 0, vocalize = 0, append = 0, stop_tts = 0;
     int wait_tts = 0, print_json = 0, legacy = -1; /* -1 — автоопределение */
     int old_api = 0, vincall_sent = 0;
