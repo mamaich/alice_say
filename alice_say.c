@@ -320,6 +320,16 @@ static int send_frame(int fd, const buf_t* msg) {
     return write_all(fd, msg->p, msg->len);
 }
 
+/* заменить в сериализованном сообщении один uuid (36 символов) на другой той же длины */
+static void replace_id(buf_t* b, const char* from, const char* to) {
+    if (!b->len) return;
+    uint8_t *p = b->p, *e = b->p + b->len;
+    while (p < e && (p = memmem(p, (size_t)(e - p), from, 36)) != NULL) {
+        memcpy(p, to, 36);
+        p += 36;
+    }
+}
+
 /* Обработка quasar.proto.AliceState: печать ответа (-j) и отслеживание речи (SPEAKING -> другое) */
 static void handle_state(const uint8_t* d, size_t n, const char* reqid, int print_json, int got_reply,
                          int* printed, int* tts_started, int* got_tts) {
@@ -355,7 +365,8 @@ static void usage(const char* argv0) {
         "  -p <порт>      порт aliced (по умолчанию из quasar.cfg, иначе 9875)\n"
         "  -c <файл>      путь к quasar.cfg (по умолчанию /system/vendor/quasar/quasar.cfg)\n"
         "  -H <хост>      адрес (по умолчанию 127.0.0.1)\n"
-        "  -t <сек>       сколько ждать ответа на запрос (по умолчанию 60; 0 — не ждать)\n"
+        "  -t <сек>       сколько ждать ответа на запрос (по умолчанию 60; 0 — не ждать);\n"
+        "                 если станция «не готова» (code=2), запрос повторяется раз в секунду\n"
         "  -T <сек>       (для -w) сколько ждать окончания речи после ответа (по умолчанию 60)\n"
         "  -w             ждать окончания речи (по alice_state: SPEAKING -> не SPEAKING)\n"
         "  -j             напечатать ответ: JSON VINS (старые прошивки) или текст ответа Алисы\n"
@@ -542,24 +553,23 @@ int main(int argc, char** argv) {
         else vlog("формат IPC: %s", legacy ? "старый (remoting=210)" : "конверт 252/253");
     }
 
-    buf_t qm = {0};
+    /* отправленные кадры храним — для повтора запроса, если станция не готова */
+    buf_t qm_old = {0}, qm_env = {0};
     if (old_api && vincall.len) {
         /* -O: только vins_call (прошивки без Remoting) */
         if (send_frame(fd, &vincall) < 0) die("send: %s", strerror(errno));
         vincall_sent = 1;
         vlog("отправлен vins_call (старый API)");
     } else if (legacy != 0) { /* старый формат (или неизвестно) */
-        pb_msg(&qm, QM_REMOTING, &rem);
-        if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
-        qm.len = 0;
+        pb_msg(&qm_old, QM_REMOTING, &rem);
+        if (send_frame(fd, &qm_old) < 0) die("send: %s", strerror(errno));
     }
     if (!vincall_sent && legacy != 1) { /* конверт (или неизвестно) */
-        pb_msg(&qm, QM_ENV_PAYLOAD, &rem);
-        pb_uint(&qm, QM_ENV_TYPE, QM_REMOTING);
-        if (send_frame(fd, &qm) < 0) die("send: %s", strerror(errno));
+        pb_msg(&qm_env, QM_ENV_PAYLOAD, &rem);
+        pb_uint(&qm_env, QM_ENV_TYPE, QM_REMOTING);
+        if (send_frame(fd, &qm_env) < 0) die("send: %s", strerror(errno));
     }
     vlog("запрос отправлен, request_id=%s", reqid);
-    b_free(&qm);
     b_free(&rem);
 
     /* для -x / -v ответов с request_id нет */
@@ -589,7 +599,29 @@ int main(int argc, char** argv) {
     int remoting_ack = 0;
     long long fallback_ms = (!vincall_sent && legacy != 0 && vincall.len && need_reply) ? start_ms + 3000 : 0;
 
+    /* «Станция не готова» (DeviceNotReady: идёт настройка/применение обновления, блокировка Алисы) —
+     * обычно состояние временное, повторяем запрос раз в секунду, пока не истечёт -t. */
+    long long retry_ms = 0;
+    int retries = 0;
+
     while (!(got_reply && got_tts)) {
+        if (retry_ms && now_ms() >= retry_ms) {
+            char nid[37];
+            make_uuid(nid);
+            replace_id(&qm_old, reqid, nid);
+            replace_id(&qm_env, reqid, nid);
+            replace_id(&vincall, reqid, nid);
+            memcpy(reqid, nid, sizeof nid);
+            if (vincall_sent) {
+                if (send_frame(fd, &vincall) < 0) die("send: %s", strerror(errno));
+            } else {
+                if (qm_old.len && send_frame(fd, &qm_old) < 0) die("send: %s", strerror(errno));
+                if (qm_env.len && send_frame(fd, &qm_env) < 0) die("send: %s", strerror(errno));
+            }
+            retry_ms = 0;
+            retries++;
+            vlog("повтор запроса #%d, request_id=%s", retries, reqid);
+        }
         if (fallback_ms && !remoting_ack && !vincall_sent && now_ms() >= fallback_ms) {
             vlog("нет подтверждения Remoting-запроса за 3 с — отправляю vins_call (старый API)");
             if (send_frame(fd, &vincall) < 0) die("send: %s", strerror(errno));
@@ -667,6 +699,18 @@ int main(int argc, char** argv) {
                     printf("%.*s\n", (int)js.n, (const char*)js.d);
                     printed = 1;
                 }
+                if (status != 0) {
+                    int hc = pb_find(vcr.d, vcr.n, VCR_ERROR_CODE, &ec) && ec.wt == 2;
+                    int ht = pb_find(vcr.d, vcr.n, VCR_ERROR_TEXT, &et) && et.wt == 2;
+                    if (hc && memmem(ec.d, ec.n, "NotReady", 8) &&
+                        now_ms() + 1000 < start_ms + (long long)timeout_s * 1000) {
+                        if (!retries)
+                            fprintf(stderr, "alice_say: станция не готова (%.*s), повторяю запрос...\n",
+                                    ht ? (int)et.n : 0, ht ? (const char*)et.d : "");
+                        retry_ms = now_ms() + 1000;
+                        continue;
+                    }
+                }
                 got_reply = 1;
                 reply_ms = now_ms();
                 if (status == 0) {
@@ -723,6 +767,14 @@ int main(int argc, char** argv) {
                 } else if (method == REV_ERROR) {
                     int code = pb_find(f.d, f.n, REV_ERROR_CODE, &ec) ? (int)ec.v : -1;
                     int has_t = pb_find(f.d, f.n, REV_ERROR_TEXT, &et) && et.wt == 2;
+                    if (code == 2 /* ErrorDeviceNotReady */ &&
+                        now_ms() + 1000 < start_ms + (long long)timeout_s * 1000) {
+                        if (!retries)
+                            fprintf(stderr, "alice_say: станция не готова (%.*s), повторяю запрос...\n",
+                                    has_t ? (int)et.n : 0, has_t ? (const char*)et.d : "");
+                        retry_ms = now_ms() + 1000;
+                        continue;
+                    }
                     fprintf(stderr, "alice_say: ошибка Алисы (code=%d): %.*s\n", code,
                             has_t ? (int)et.n : 0, has_t ? (const char*)et.d : "");
                     got_reply = 1;
