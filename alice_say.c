@@ -71,6 +71,7 @@
 #define VR_EVENT_SOURCE 7
 #define VR_IGNORE_ANSWER 8
 #define VR_VOICE_SESSION 12
+#define VR_IGNORE_CRITICAL_UPDATE 11
 
 #define ES_EVENT 1                 /* NAlice.TEventSource */
 #define ES_SOURCE 2
@@ -485,6 +486,8 @@ int main(int argc, char** argv) {
         pb_uint(&vr, VR_IS_ENQUEUED, 0);
         pb_uint(&vr, VR_IS_PARALLEL, 0);
         pb_uint(&vr, VR_IGNORE_ANSWER, 0);
+        /* как у будильников и серверных действий: не отказывать, пока применяется критическое обновление */
+        pb_uint(&vr, VR_IGNORE_CRITICAL_UPDATE, 1);
         pb_uint(&vr, VR_VOICE_SESSION, 1); /* без voice_session ответ не озвучивается */
         pb_msg(&vr, VR_EVENT_SOURCE, &es);
 
